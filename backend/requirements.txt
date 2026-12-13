@@ -1,0 +1,29 @@
+# --- Web framework ---
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+pydantic-settings==2.7.0
+
+# --- Database ---
+SQLAlchemy[asyncio]==2.0.36
+aiosqlite==0.20.0
+asyncpg==0.30.0
+
+# --- AI / agent orchestration ---
+langgraph==0.2.62
+langgraph-checkpoint-sqlite==2.0.3
+langchain-core>=0.3.30,<0.4
+langchain-openai>=0.3.0,<0.4
+
+# --- Integrations ---
+httpx==0.28.1
+feedparser==6.0.11
+beautifulsoup4==4.12.3
+
+# --- Utilities ---
+python-dotenv==1.0.1
+tenacity==9.0.0
+
+# --- Tests ---
+pytest==8.3.4
+pytest-asyncio==0.25.0
