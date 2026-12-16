@@ -1,6 +1,6 @@
 """Application configuration.
 
-Secrets are read from environment variables / backend/.env only. They are never
+Secrets are read from environment variables / backend/app/.env only. They are never
 serialised to the frontend; the settings API exposes boolean flags instead.
 """
 
@@ -19,7 +19,7 @@ DATA_DIR = BACKEND_DIR / "data"
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(BACKEND_DIR / ".env"),
+        env_file=(BACKEND_DIR / "app" / ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",

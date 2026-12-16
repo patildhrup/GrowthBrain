@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 class PublishingAdapter(Protocol):
     name: str
 
-    async def publish(self, draft: ContentDraft) -> dict[str, Any]: ...
+    async def publish(self, draft: ContentDraft, *, scheduled_for: datetime | None = None) -> dict[str, Any]: ...
 
 
 class FacebookPageAdapter:
@@ -71,7 +71,7 @@ class FacebookPageAdapter:
             "FACEBOOK_PAGE_ID explicitly to the Page you want to publish to."
         )
 
-    async def publish(self, draft: ContentDraft) -> dict[str, Any]:
+    async def publish(self, draft: ContentDraft, *, scheduled_for: datetime | None = None) -> dict[str, Any]:
         page_id, token = await self._resolve_page()
         message = draft.body.strip()
         if not message:
@@ -82,6 +82,15 @@ class FacebookPageAdapter:
         params: dict[str, Any] = {"message": message, "access_token": token}
         if link:
             params["link"] = str(link)[:2000]
+        scheduled_ts = None
+        if scheduled_for is not None:
+            target = as_utc(scheduled_for)
+            now = utcnow()
+            min_ts = int(now.timestamp()) + 11 * 60  # Facebook requires >= 10 min in future
+            max_ts = int(now.timestamp()) + 30 * 24 * 60 * 60  # 30 days
+            scheduled_ts = max(min_ts, min(int(target.timestamp()), max_ts))
+            params["published"] = "false"
+            params["scheduled_publish_time"] = str(scheduled_ts)
         endpoint = f"{settings.resolved_meta_graph_base}/{page_id}/feed"
         try:
             async with httpx.AsyncClient(timeout=settings.publish_timeout_seconds) as client:
@@ -96,15 +105,20 @@ class FacebookPageAdapter:
             payload = response.json()
         except ValueError as exc:
             raise ToolExecutionError("Facebook returned a non-JSON response") from exc
-        external_id = payload.get("id")
+        external_id = payload.get("id") or payload.get("post_id")
         if not external_id:
-            raise ToolExecutionError("Facebook did not return a post id")
-        return {
+            raise ToolExecutionError(f"Facebook did not return a post id: {payload}")
+        result = {
             "external_id": str(external_id),
-            "url": f"https://www.facebook.com/{page_id}/posts/{external_id}",
+            "url": f"https://www.facebook.com/{external_id}",
+            "page_id": page_id,
             "mode": "live",
             "adapter": self.name,
         }
+        if scheduled_ts is not None:
+            result["scheduled_publish_time"] = scheduled_ts
+            result["scheduled"] = True
+        return result
 
 
 class LinkedInAdapter:
@@ -116,7 +130,7 @@ class LinkedInAdapter:
                 "Live LinkedIn publishing requires LINKEDIN_ACCESS_TOKEN and LINKEDIN_AUTHOR_URN."
             )
 
-    async def publish(self, draft: ContentDraft) -> dict[str, Any]:
+    async def publish(self, draft: ContentDraft, *, scheduled_for: datetime | None = None) -> dict[str, Any]:
         text = draft.body.strip()
         if len(text) > 3000:
             raise ToolExecutionError("LinkedIn post exceeds the 3000 character limit")
@@ -160,7 +174,7 @@ class InstagramAdapter:
                 "Live Instagram publishing requires INSTAGRAM_ACCESS_TOKEN and INSTAGRAM_ACCOUNT_ID."
             )
 
-    async def publish(self, draft: ContentDraft) -> dict[str, Any]:
+    async def publish(self, draft: ContentDraft, *, scheduled_for: datetime | None = None) -> dict[str, Any]:
         image_url = (draft.meta or {}).get("image_url")
         if not image_url:
             raise ToolExecutionError(
@@ -236,32 +250,60 @@ class PublishingService:
                 await session.execute(select(Publication).where(Publication.draft_id == draft_id))
             ).scalars().first()
             if existing:
-                if existing.status == "scheduled" and scheduled_for:
+                if existing.status == "scheduled":
                     return self._publication_dict(existing)
                 raise ToolExecutionError("Draft already has a publication record (duplicate blocked)")
             adapter = await self._adapter_for(draft)
             mode = "live"
 
             if scheduled_for and as_utc(scheduled_for) > utcnow():
-                publication = Publication(
-                    workflow_id=workflow_id,
-                    draft_id=draft_id,
-                    platform=draft.platform,
-                    adapter=adapter.name,
-                    mode=mode,
-                    status="scheduled",
-                    published_at=as_utc(scheduled_for),
-                    meta={
-                        "approval_id": approval_id,
-                        "approval_hash": approval["content_hash"],
-                        "decision_by": approval.get("decided_by"),
-                        "scheduled": True,
-                    },
-                )
-                session.add(publication)
-                await session.commit()
-                await session.refresh(publication)
-                result = self._publication_dict(publication)
+                # For Facebook, send scheduled_publish_time so the post appears in
+                # Facebook's native scheduler. For other adapters, queue locally.
+                if adapter.name == "facebook":
+                    external = await adapter.publish(draft, scheduled_for=scheduled_for)
+                    publication = Publication(
+                        workflow_id=workflow_id,
+                        draft_id=draft_id,
+                        platform=draft.platform,
+                        adapter=adapter.name,
+                        mode=mode,
+                        external_id=external.get("external_id"),
+                        status="scheduled",
+                        published_at=as_utc(scheduled_for),
+                        meta={
+                            "approval_id": approval_id,
+                            "approval_hash": approval["content_hash"],
+                            "decision_by": approval.get("decided_by"),
+                            "adapter_response": external,
+                            "scheduled": True,
+                            "scheduled_on_platform": True,
+                        },
+                    )
+                    session.add(publication)
+                    await session.commit()
+                    await session.refresh(publication)
+                    result = self._publication_dict(publication)
+                else:
+                    publication = Publication(
+                        workflow_id=workflow_id,
+                        draft_id=draft_id,
+                        platform=draft.platform,
+                        adapter=adapter.name,
+                        mode=mode,
+                        status="scheduled",
+                        published_at=as_utc(scheduled_for),
+                        meta={
+                            "approval_id": approval_id,
+                            "approval_hash": approval["content_hash"],
+                            "decision_by": approval.get("decided_by"),
+                            "scheduled": True,
+                            "scheduled_on_platform": False,
+                        },
+                    )
+                    session.add(publication)
+                    await session.commit()
+                    await session.refresh(publication)
+                    result = self._publication_dict(publication)
             else:
                 external = await adapter.publish(draft)
                 publication = Publication(
@@ -305,15 +347,20 @@ class PublishingService:
                 await session.refresh(publication)
                 result = self._publication_dict(publication)
 
+        url = ((result.get("meta") or {}).get("adapter_response") or {}).get("url")
+        if result["status"] == "published":
+            msg = f"Published {draft.platform} via {result['adapter']} ({result['mode']} mode)"
+            if url:
+                msg += f" ? {url}"
+        else:
+            msg = f"Scheduled {draft.platform} for {result['published_at']} via {result['adapter']}"
+            if url:
+                msg += f" ? {url}"
         await event_service.emit(
             workflow_id,
             "publication.completed" if result["status"] == "published" else "publication.scheduled",
             agent="publisher",
-            message=(
-                f"Published {draft.platform} via {result['adapter']} ({result['mode']} mode)"
-                if result["status"] == "published"
-                else f"Scheduled {draft.platform} for {result['published_at']}"
-            ),
+            message=msg,
             data=result,
         )
         return result
@@ -336,6 +383,17 @@ class PublishingService:
                 )
             ).scalars().all()
             for publication in rows:
+                # Already scheduled natively on the platform (e.g. Facebook) ? the
+                # platform will publish it. Just mark our record as published.
+                if (publication.meta or {}).get("scheduled_on_platform"):
+                    draft = await session.get(ContentDraft, publication.draft_id)
+                    publication.status = "published"
+                    if draft:
+                        draft.status = "published"
+                        draft.published_at = publication.published_at or utcnow()
+                    publication.meta = {**(publication.meta or {}), "confirmed_at": utcnow().isoformat()}
+                    published.append(self._publication_dict(publication))
+                    continue
                 approval_id = (publication.meta or {}).get("approval_id")
                 draft = await session.get(ContentDraft, publication.draft_id)
                 if not draft or not approval_id:
