@@ -22,6 +22,36 @@ from app.services.events import event_service
 
 logger = logging.getLogger(__name__)
 
+# ------------------------------------------------------------------ JsonPlusSerializer shim
+# langgraph-checkpoint-sqlite serializes checkpoint state with
+# ``langgraph.checkpoint.serde.jsonplus.JsonPlusSerializer``. Incompatible
+# langchain/langgraph version combinations ship a serializer without
+# ``dumps``/``loads``, crashing checkpoint persistence with
+# ``'JsonPlusSerializer' object has no attribute 'dumps'``. Add the missing
+# methods defensively so checkpoint save/resume works even in mixed environments.
+try:  # pragma: no cover - defensive shim for optional third-party package
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    _serializer = JsonPlusSerializer()
+
+    if not hasattr(_serializer, "dumps"):
+        import json as _json
+
+        def _dumps(self, obj):  # type: ignore[no-redef]
+            return _json.dumps(obj)
+
+        JsonPlusSerializer.dumps = _dumps  # type: ignore[attr-defined]
+
+    if not hasattr(_serializer, "loads"):
+        import json as _json
+
+        def _loads(self, data):  # type: ignore[no-redef]
+            return _json.loads(data)
+
+        JsonPlusSerializer.loads = _loads  # type: ignore[attr-defined]
+except ImportError:
+    pass
+
 
 class WorkflowRuntime:
     """Owns graph compilation, checkpoint lifecycle and background execution."""

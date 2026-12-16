@@ -6,9 +6,16 @@ from typing import Any
 from sqlalchemy import select
 
 from app.agents.base import AgentContext, AgentResult
+from app.core.errors import LLMError
 from app.database.base import SessionLocal
 from app.database.models import Campaign
-from app.schemas.agents import CalendarItem, StrategyOutput
+from app.schemas.agents import (
+    CalendarItem,
+    MetricTarget,
+    Persona,
+    PlatformRecommendation,
+    StrategyOutput,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,11 +31,20 @@ Rules:
 - Return JSON matching the requested schema exactly."""
 
 
-def _strategy_markdown(strategy: StrategyOutput, product: str, mock: bool) -> str:
+def _strategy_markdown(
+    strategy: StrategyOutput, product: str, mock: bool, fallback: bool = False
+) -> str:
+    provenance = (
+        "**DETERMINISTIC FALLBACK (LLM output could not be validated)**"
+        if fallback
+        else "**MOCK STRATEGY (deterministic provider)**"
+        if mock
+        else "Model-generated strategy"
+    )
     lines = [
         f"# Marketing strategy — {product}",
         "",
-        f"> {'**MOCK STRATEGY (deterministic provider)**' if mock else 'Model-generated strategy'}",
+        f"> {provenance}",
         "",
         "## Positioning",
         strategy.positioning,
@@ -91,6 +107,74 @@ def _compact_competitor_artifact(artifact: dict[str, Any] | None) -> dict[str, A
     }
 
 
+def _deterministic_strategy(
+    brief: dict[str, Any],
+    platforms: list[str],
+    competitor_research: dict[str, Any],
+) -> StrategyOutput:
+    """Brief-derived strategy used only when the LLM never returns valid JSON.
+
+    This is a rule-based fallback, not an external integration or a mock API.
+    It is labelled as a fallback in the artifact so reviewers can see its origin.
+    """
+    product = str(brief.get("product_name") or "the product")
+    objective = str(brief.get("objective") or "increase qualified demand")
+    audience = str(brief.get("target_audience") or "the target buyer")
+    voice = str(brief.get("brand_voice") or "clear and evidence-led")
+    pillars = [
+        f"Problem framing for {audience}",
+        f"How {product} solves it",
+        "Proof and customer evidence",
+        "Category point of view",
+    ]
+    duration = max(7, min(90, int(brief.get("duration_days") or 30)))
+    usable_platforms = platforms or ["linkedin"]
+    calendar = [
+        CalendarItem(
+            day=day + 1,
+            platform=usable_platforms[day % len(usable_platforms)],
+            topic=pillars[day % len(pillars)],
+            format="post",
+            hook=f"Fallback plan day {day + 1}: {pillars[day % len(pillars)]}",
+            cta="Start a conversation",
+        )
+        for day in range(min(14, duration))
+    ]
+    competitor_angles = [
+        f"Contrast with {item.get('name')}: {item.get('positioning') or 'review positioning'}"
+        for item in competitor_research.get("competitors", [])[:3]
+    ] or ["Validate competitor claims before publishing; no evidence was retrieved."]
+    return StrategyOutput(
+        positioning=f"{product} for {audience}, positioned against the status quo.",
+        value_proposition=f"{product}: {str(brief.get('product_description') or objective)[:400]}",
+        key_messages=[f"{objective}", f"Built for {audience}.", f"Voice: {voice}."],
+        personas=[
+            Persona(
+                name="Primary buyer",
+                description=audience,
+                pain_points=["Manual, fragmented workflows", "Unclear ownership"],
+                motivations=["Faster decisions", "Measurable outcomes"],
+            )
+        ],
+        recommended_platforms=[
+            PlatformRecommendation(
+                platform=platform,
+                rationale="Selected in the campaign brief.",
+                cadence="2-3 posts per week",
+            )
+            for platform in usable_platforms
+        ],
+        content_pillars=pillars,
+        calendar=calendar,
+        success_metrics=[
+            MetricTarget(metric="qualified_conversations", target="10 in 30 days", rationale=f"Supports: {objective}"),
+            MetricTarget(metric="engagement_rate", target="3% average", rationale="Leading indicator of resonance"),
+        ],
+        competitor_angles=competitor_angles,
+        risks=["Fallback strategy: no model-generated claim validation was available."],
+    )
+
+
 async def run_strategist(ctx: AgentContext) -> AgentResult:
     brief = ctx.brief
     product = brief.get("product_name") or "the product"
@@ -103,21 +187,42 @@ async def run_strategist(ctx: AgentContext) -> AgentResult:
         "memory": ctx.memory_brief(),
         "market_summary": (artifact or {}).get("summary"),
     }
-    result = await ctx.llm.structured(
-        StrategyOutput,
-        system=SYSTEM,
-        user=(
-            f"Build a marketing strategy for {product}.\n"
-            f"Objective: {brief.get('objective')}\nAudience: {brief.get('target_audience')}\n"
-            f"Brand voice: {brief.get('brand_voice')}\nPlatforms: {', '.join(ctx.platforms)}\n"
-            f"Campaign duration: {brief.get('duration_days', 30)} days\n"
-            "Include a practical content calendar and explicit success metrics. "
-            "Use the competitor evidence; do not fabricate market data."
-        ),
-        context=context,
-        agent=ctx.agent,
-    )
-    strategy: StrategyOutput = result.data  # type: ignore[assignment]
+    fallback_reason: str | None = None
+    try:
+        result = await ctx.llm.structured(
+            StrategyOutput,
+            system=SYSTEM,
+            user=(
+                f"Build a marketing strategy for {product}.\n"
+                f"Objective: {brief.get('objective')}\nAudience: {brief.get('target_audience')}\n"
+                f"Brand voice: {brief.get('brand_voice')}\nPlatforms: {', '.join(ctx.platforms)}\n"
+                f"Campaign duration: {brief.get('duration_days', 30)} days\n"
+                "Include a practical content calendar and explicit success metrics. "
+                "Use the competitor evidence; do not fabricate market data."
+            ),
+            context=context,
+            agent=ctx.agent,
+        )
+        strategy: StrategyOutput = result.data  # type: ignore[assignment]
+        provider, model, latency_ms, mock = (
+            result.provider,
+            result.model,
+            result.latency_ms,
+            result.is_mock,
+        )
+    except LLMError as exc:
+        # Never let a malformed model response abort the campaign. The fallback
+        # is deterministic, labelled, and still passes through the same
+        # approval gate as a model-generated strategy.
+        fallback_reason = str(exc)[:800]
+        logger.warning("Strategy LLM output rejected; using labelled fallback: %s", fallback_reason)
+        strategy = _deterministic_strategy(brief, ctx.platforms, competitor_research)
+        provider, model, latency_ms, mock = "deterministic", "brief-derived-v1", 0, False
+        await ctx.emit(
+            "agent.fallback",
+            message="Strategy LLM output could not be validated; using a labelled deterministic strategy.",
+            data={"reason": fallback_reason[:400], "is_mock": False},
+        )
     if not strategy.calendar:
         strategy.calendar = [
             # Never leave the campaign without a schedule; deterministically
@@ -159,29 +264,36 @@ async def run_strategist(ctx: AgentContext) -> AgentResult:
         await session.refresh(campaign)
         campaign_id = campaign.id
 
-    mock = result.is_mock
-    content = _strategy_markdown(strategy, str(product), mock)
+    content = _strategy_markdown(strategy, str(product), mock, fallback=bool(fallback_reason))
     await ctx.emit(
         "agent.finding",
         message=(
             f"Strategy ready: {len(strategy.content_pillars)} pillars, "
             f"{len(strategy.calendar)} calendar items, {len(strategy.personas)} personas."
+            + (" [DETERMINISTIC FALLBACK]" if fallback_reason else "")
         ),
         data={
             "campaign_id": campaign_id,
             "is_mock": mock,
+            "strategy_source": "deterministic_fallback" if fallback_reason else "llm",
+            "fallback_reason": fallback_reason,
             "positioning": strategy.positioning[:500],
         },
     )
     return AgentResult(
-        summary=f"{strategy.positioning[:600]} Calendar: {len(strategy.calendar)} items.",
+        summary=(
+            f"{strategy.positioning[:600]} Calendar: {len(strategy.calendar)} items."
+            + (" (deterministic fallback)" if fallback_reason else "")
+        ),
         content=content,
         structured=strategy.model_dump(mode="json"),
         meta={
-            "provider": result.provider,
-            "model": result.model,
-            "latency_ms": result.latency_ms,
+            "provider": provider,
+            "model": model,
+            "latency_ms": latency_ms,
             "is_mock": mock,
+            "strategy_source": "deterministic_fallback" if fallback_reason else "llm",
+            "fallback_reason": fallback_reason,
             "campaign_id": campaign_id,
         },
         state_updates={

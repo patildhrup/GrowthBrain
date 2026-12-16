@@ -7,11 +7,11 @@ from typing import Any, TypeVar
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.core.config import settings
 from app.core.errors import LLMError, LLMNotConfiguredError
-from app.core.utils import extract_json_object
+from app.core.utils import extract_json_candidates, truncate
 from app.llm.mock import MockLLM
 
 logger = logging.getLogger(__name__)
@@ -151,39 +151,67 @@ class LLMService:
         base_prompt = (
             f"{user}\n\n"
             "### Response contract\n"
-            f"Return exactly one JSON object that validates against this JSON Schema "
-            f"({schema.__name__}). Do not wrap it in markdown and do not add commentary.\n"
+            f"Return exactly one complete JSON object that validates against this JSON Schema "
+            f"({schema.__name__}). Output raw JSON only: no markdown fences, no commentary, "
+            "no trailing commas, and no text after the closing brace. Escape newlines inside "
+            "string values as \\n. Finish the whole object before you stop generating.\n"
             f"{schema_json}\n"
         )
-        attempts = max_attempts or (settings.llm_max_retries + 1)
+        attempts = max(1, max_attempts or (settings.llm_max_retries + 1))
         last_error: Exception | None = None
+        last_raw = ""
         for attempt in range(1, attempts + 1):
             repair = ""
             if last_error is not None:
                 repair = (
-                    "\nYour previous response could not be validated. Error: "
-                    f"{last_error}. Return a corrected JSON object only."
+                    "\nYour previous response was rejected. Error: "
+                    f"{truncate(str(last_error), 500)}.\n"
+                    "Try again. Return ONLY one complete, valid JSON object and nothing else. "
+                    "Do not use markdown fences. Do not add trailing commas. If you ran out of "
+                    "tokens, produce a shorter but complete object this time."
                 )
+                if last_raw:
+                    repair += f"\nPrevious response excerpt: {truncate(last_raw, 500)}"
             try:
                 raw = await self._complete(system, base_prompt + repair)
-                payload = extract_json_object(raw)
-                data = schema.model_validate(payload)
-                latency = int((time.perf_counter() - started) * 1000)
-                logger.info(
-                    "LLM[%s] %s -> %s (%dms, attempt %d)",
-                    self.config.provider,
-                    agent,
-                    schema.__name__,
-                    latency,
-                    attempt,
-                )
-                return StructuredResult(
-                    data=data,
-                    provider=self.config.provider,
-                    model=self.config.model,
-                    latency_ms=latency,
-                    is_mock=False,
-                    attempts=attempt,
+                last_raw = raw
+                candidates = extract_json_candidates(raw)
+                if not candidates:
+                    raise ValueError(
+                        f"no complete or repairable JSON object found: {truncate(raw, 240)}"
+                    )
+                validation_errors: list[str] = []
+                for candidate in candidates:
+                    try:
+                        data = schema.model_validate(candidate.data)
+                    except ValidationError as exc:
+                        validation_errors.append(truncate(str(exc), 600))
+                        continue
+                    latency = int((time.perf_counter() - started) * 1000)
+                    logger.info(
+                        "LLM[%s] %s -> %s (%dms, attempt %d, candidates %d%s)",
+                        self.config.provider,
+                        agent,
+                        schema.__name__,
+                        latency,
+                        attempt,
+                        len(candidates),
+                        ", repaired" if candidate.repaired else "",
+                    )
+                    return StructuredResult(
+                        data=data,
+                        provider=self.config.provider,
+                        model=self.config.model,
+                        latency_ms=latency,
+                        is_mock=False,
+                        attempts=attempt,
+                        meta={
+                            "json_candidates": len(candidates),
+                            "json_repaired": candidate.repaired,
+                        },
+                    )
+                raise ValueError(
+                    truncate("; ".join(validation_errors) or "no candidate matched the schema", 900)
                 )
             except Exception as exc:  # noqa: BLE001 - provider errors are surfaced below
                 last_error = exc
@@ -197,7 +225,11 @@ class LLMService:
                 )
         raise LLMError(
             f"LLM did not return valid {schema.__name__} after {attempts} attempts: {last_error}",
-            details={"provider": self.config.provider, "model": self.config.model},
+            details={
+                "provider": self.config.provider,
+                "model": self.config.model,
+                "response_excerpt": truncate(last_raw, 600),
+            },
         )
 
     async def text(self, *, system: str, user: str) -> str:

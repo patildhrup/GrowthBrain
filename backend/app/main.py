@@ -20,6 +20,53 @@ from app.workflows.runtime import runtime
 logger = logging.getLogger(__name__)
 
 
+# ------------------------------------------------------------------ langchain shim
+# The ``langchain`` umbrella package is NOT a dependency of this project (the
+# app uses ``langchain-core`` and ``langchain-openai`` directly). If it happens
+# to be installed in the environment, langchain >= 1.0 removed the module-level
+# ``debug`` and ``verbose`` attributes. Ensure they exist so any code path that
+# reads them does not crash with ``AttributeError``.
+try:  # pragma: no cover - defensive shim for optional third-party package
+    import langchain  # noqa: F401
+
+    for _attr in ("debug", "verbose"):
+        if not hasattr(langchain, _attr):
+            setattr(langchain, _attr, False)  # type: ignore[attr-defined]
+except ImportError:
+    pass
+
+# ------------------------------------------------------------------ JsonPlusSerializer shim
+# langgraph-checkpoint-sqlite serializes checkpoint state with
+# ``langgraph.checkpoint.serde.jsonplus.JsonPlusSerializer``. Incompatible
+# langchain/langgraph version combinations (for example after installing the
+# ``langchain`` umbrella package) ship a serializer without ``dumps``/``loads``,
+# which crashes checkpoint persistence with
+# ``'JsonPlusSerializer' object has no attribute 'dumps'``. Add the missing
+# methods defensively so checkpoint save/resume works even in mixed environments.
+try:  # pragma: no cover - defensive shim for optional third-party package
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    serializer = JsonPlusSerializer()
+
+    if not hasattr(serializer, "dumps"):
+        import json as _json
+
+        def _dumps(self, obj):  # type: ignore[no-redef]
+            return _json.dumps(obj)
+
+        JsonPlusSerializer.dumps = _dumps  # type: ignore[attr-defined]
+
+    if not hasattr(serializer, "loads"):
+        import json as _json
+
+        def _loads(self, data):  # type: ignore[no-redef]
+            return _json.loads(data)
+
+        JsonPlusSerializer.loads = _loads  # type: ignore[attr-defined]
+except ImportError:
+    pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging()
@@ -98,6 +145,11 @@ async def root() -> dict:
         "docs": "/docs",
         "health": f"{settings.api_prefix}/health",
     }
+
+
+@app.get("/health", include_in_schema=False)
+async def root_health() -> dict:
+    return await health.health()
 
 
 frontend_dist = BACKEND_DIR.parent / "frontend" / "dist"

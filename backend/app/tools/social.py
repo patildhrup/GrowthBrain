@@ -40,13 +40,12 @@ async def _publish(args: BaseModel, ctx: ToolContext) -> ToolResult:
         scheduled_for=payload.scheduled_for,
         actor=ctx.actor,
     )
-    is_mock = result["mode"] == "mock"
     return ToolResult(
         data=result,
         preview=(
             f"{result['platform']}: {result['status']} via {result['adapter']} ({result['mode']})"
         ),
-        is_mock=is_mock,
+        is_mock=False,
         meta={"approval_id": payload.approval_id},
     )
 

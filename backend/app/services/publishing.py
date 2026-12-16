@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import hashlib
 import logging
-from datetime import UTC, datetime
-from datetime import timedelta
+from datetime import datetime
 from typing import Any, Protocol
 
 import httpx
@@ -14,7 +12,7 @@ from app.core.config import settings
 from app.core.errors import ApprovalError, ToolExecutionError
 from app.core.utils import as_utc, sha256_text, truncate, utcnow
 from app.database.base import SessionLocal
-from app.database.models import Approval, Campaign, ContentDraft, Publication
+from app.database.models import Campaign, ContentDraft, Publication
 from app.services.approval import approval_service
 from app.services.events import event_service
 
@@ -27,19 +25,85 @@ class PublishingAdapter(Protocol):
     async def publish(self, draft: ContentDraft) -> dict[str, Any]: ...
 
 
-class MockPublishingAdapter:
-    """Development adapter. Clearly labelled everywhere it is used."""
+class FacebookPageAdapter:
+    """Publishes an approved draft to a Facebook Page via the Graph API."""
 
-    name = "mock"
+    name = "facebook"
+
+    def __init__(self) -> None:
+        self.page_id = settings.resolved_facebook_page_id
+        self.token = settings.resolved_facebook_page_token
+        if not self.token:
+            raise ToolExecutionError(
+                "Live Facebook publishing requires a Page Access Token. Set "
+                "FACEBOOK_PAGE_ACCESS_TOKEN (META_GRAPH_API holding a token is also "
+                "accepted) in backend/.env."
+            )
+
+    async def _resolve_page(self) -> tuple[str, str]:
+        """Resolve the target Page from the token when no Page id is configured."""
+        if self.page_id:
+            return self.page_id, self.token
+        base = settings.resolved_meta_graph_base
+        try:
+            async with httpx.AsyncClient(timeout=settings.publish_timeout_seconds) as client:
+                me = await client.get(
+                    f"{base}/me",
+                    params={"fields": "id,name", "access_token": self.token},
+                )
+                accounts = await client.get(
+                    f"{base}/me/accounts",
+                    params={"fields": "id,name,access_token", "access_token": self.token},
+                )
+        except httpx.HTTPError as exc:
+            raise ToolExecutionError(f"Facebook Page discovery failed: {exc}") from exc
+        if accounts.status_code < 300:
+            pages = (accounts.json() or {}).get("data") or []
+            if pages:
+                page = pages[0]
+                return str(page["id"]), str(page.get("access_token") or self.token)
+        if me.status_code < 300:
+            identity = me.json() or {}
+            if identity.get("id"):
+                return str(identity["id"]), self.token
+        raise ToolExecutionError(
+            "Could not resolve a Facebook Page from the configured token. Set "
+            "FACEBOOK_PAGE_ID explicitly to the Page you want to publish to."
+        )
 
     async def publish(self, draft: ContentDraft) -> dict[str, Any]:
-        digest = hashlib.sha256(draft.id.encode()).hexdigest()[:12]
+        page_id, token = await self._resolve_page()
+        message = draft.body.strip()
+        if not message:
+            raise ToolExecutionError("Refusing to publish an empty Facebook post")
+        if len(message) > 63_206:
+            raise ToolExecutionError("Facebook post exceeds the 63206 character limit")
+        link = (draft.meta or {}).get("link") or (draft.meta or {}).get("url")
+        params: dict[str, Any] = {"message": message, "access_token": token}
+        if link:
+            params["link"] = str(link)[:2000]
+        endpoint = f"{settings.resolved_meta_graph_base}/{page_id}/feed"
+        try:
+            async with httpx.AsyncClient(timeout=settings.publish_timeout_seconds) as client:
+                response = await client.post(endpoint, params=params)
+        except httpx.HTTPError as exc:
+            raise ToolExecutionError(f"Facebook publish failed: {exc}") from exc
+        if response.status_code >= 300:
+            raise ToolExecutionError(
+                f"Facebook publish failed (HTTP {response.status_code}): {response.text[:400]}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ToolExecutionError("Facebook returned a non-JSON response") from exc
+        external_id = payload.get("id")
+        if not external_id:
+            raise ToolExecutionError("Facebook did not return a post id")
         return {
-            "external_id": f"mock-{draft.platform}-{digest}",
-            "url": f"https://mock.social/{draft.platform}/{digest}",
-            "mode": "mock",
+            "external_id": str(external_id),
+            "url": f"https://www.facebook.com/{page_id}/posts/{external_id}",
+            "mode": "live",
             "adapter": self.name,
-            "note": "Mock publish — no external platform was contacted.",
         }
 
 
@@ -100,8 +164,7 @@ class InstagramAdapter:
         image_url = (draft.meta or {}).get("image_url")
         if not image_url:
             raise ToolExecutionError(
-                "Instagram live publishing requires an image_url. Add one to the draft metadata "
-                "or use the labelled mock publishing adapter."
+                "Instagram live publishing requires an image_url. Add one to the draft metadata."
             )
         caption = draft.body.strip()
         if len(caption) > 2200:
@@ -135,19 +198,18 @@ class InstagramAdapter:
 ADAPTERS: dict[str, type] = {
     "linkedin": LinkedInAdapter,
     "instagram": InstagramAdapter,
+    "facebook": FacebookPageAdapter,
 }
 
 
 class PublishingService:
     async def _adapter_for(self, draft: ContentDraft) -> PublishingAdapter:
-        if settings.publishing_mode == "mock":
-            return MockPublishingAdapter()
         adapter_cls = ADAPTERS.get(draft.platform)
         if adapter_cls is None:
+            supported = ", ".join(sorted(ADAPTERS))
             raise ToolExecutionError(
                 f"No live publishing adapter is configured for '{draft.platform}'. "
-                "Supported live platforms: LinkedIn, Instagram. Use PUBLISHING_MODE=mock for "
-                "clearly-labelled development publishing."
+                f"Supported live platforms: {supported}."
             )
         return adapter_cls()  # type: ignore[return-value]
 
@@ -178,7 +240,7 @@ class PublishingService:
                     return self._publication_dict(existing)
                 raise ToolExecutionError("Draft already has a publication record (duplicate blocked)")
             adapter = await self._adapter_for(draft)
-            mode = "mock" if isinstance(adapter, MockPublishingAdapter) else "live"
+            mode = "live"
 
             if scheduled_for and as_utc(scheduled_for) > utcnow():
                 publication = Publication(
@@ -278,10 +340,18 @@ class PublishingService:
                 draft = await session.get(ContentDraft, publication.draft_id)
                 if not draft or not approval_id:
                     continue
-                approval = await session.get(Approval, approval_id)
-                if not approval or approval.status != "approved":
+                # Re-run the full gate, including the live content hash. A draft
+                # edited after scheduling must never be published.
+                try:
+                    approval = await approval_service.verify_draft_publishable(
+                        approval_id, publication.workflow_id, publication.draft_id
+                    )
+                except ApprovalError as exc:
                     publication.status = "blocked"
-                    publication.meta = {**(publication.meta or {}), "blocked_reason": "approval not valid"}
+                    publication.meta = {
+                        **(publication.meta or {}),
+                        "blocked_reason": str(exc)[:400],
+                    }
                     continue
                 adapter = await self._adapter_for(draft)
                 try:

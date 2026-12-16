@@ -1,0 +1,86 @@
+flowchart TD
+    %% Users & UI
+    User((User / Reviewer))
+    UI["React + Vite + Tailwind<br/>Home · Dashboard · Marketing · Research<br/>Campaigns · Research History · Approvals · Workflow Details"]
+    SSE[SSE /api/workflows/:id/stream<br/>persisted, id-replayed events]
+
+    %% API layer
+    API["FastAPI + Uvicorn<br/>REST API /api/*"]
+    UI <-->|HTTP + SSE| API
+
+    %% LangGraph orchestrator
+    subgraph Graph["LangGraph workflow (marketing | research)"]
+        direction TB
+        Planner[Planner / Orchestrator<br/>decomposes goal, revises task list mid-run]
+        Reviewer[Reviewer<br/>approves new tasks or removes finished ones]
+        Execute[Execute node<br/>runs agent runners]
+        Finalize[Finalize<br/>terminal status + long-term memory]
+        Planner --> Reviewer
+        Reviewer -->|revise| Planner
+        Reviewer -->|execute| Execute
+        Execute --> Reviewer
+        Reviewer -->|finalize| Finalize
+    end
+
+    %% Marketing agents
+    subgraph Mkt["Marketing agents"]
+        TrendWatcher[Trend Watcher<br/>competitor_research, web_search, rss_read]
+        Strategist[Strategist<br/>StrategyOutput + calendar<br/>robust JSON repair + deterministic fallback]
+        Copywriter[Copywriter<br/>platform-native drafts<br/>revises on rejection]
+        Publisher[Publisher<br/>social_publish tool<br/>re-verifies approval + content hash]
+        Analyst[Analyst<br/>engagement feedback]
+    end
+
+    %% Research agents
+    subgraph Res["Research agents (parallel)"]
+        Comp[research.competitor]
+        Eco[research.ecosystem<br/>GitHub + RSS]
+        Fwk[research.framework]
+        Partner[research.partner]
+        Synth[research.synthesizer<br/>executive report]
+    end
+
+    %% Integrations
+    subgraph Ext["External integrations (all live, all labelled)"]
+        Tavily[Tavily search]
+        Firecrawl[Firecrawl search / JS pages]
+        Trafilatura[trafilatura page extraction<br/>fallback: beautifulsoup]
+        FB[Facebook Page Graph API<br/>/ {page_id}/feed]
+        LI[LinkedIn UGC posts]
+        IG[Instagram Graph API media publish]
+    end
+
+    %% Memory tiers
+    subgraph Mem["Memory tiers"]
+        CP[LangGraph checkpoints<br/>SQLite/Postgres<br/>short-run: IDs, summaries, routing]
+        DB[(SQL tables gw_*<br/>long-run: brand voice, campaigns,<br/>sources, reports, approvals,<br/>publications, analytics)]
+        LTM[Long-term memory<br/>gw_long_term_memory<br/>research report summaries, brand facts]
+    end
+
+    %% Approval gate
+    subgraph Gate["Human approval gate (non-bypassable)"]
+        ApprovalDB[(gw_approvals<br/>content_hash, expires_at,<br/>status pending/approved/rejected/expired)]
+        Drafts[(gw_content_drafts<br/>content_hash, status)]
+        Publications[(gw_publications<br/>adapter, mode, external_id)]
+    end
+
+    %% Wiring
+    API --> Graph
+    Graph <--> Mkt
+    Graph <--> Res
+    Mkt --> Ext
+    Res --> Ext
+    Graph --> Mem
+    Graph -.->|interrupt / resume| Gate
+    Gate -.->|verifies hash| Publisher
+
+    %% Styling
+    classDef gate fill:#fbbf24,stroke:#b45309,color:#fff;
+    classDef mem fill:#a78bfa,stroke:#6b21a8,color:#fff;
+    classDef ext fill:#34d399,stroke:#059669,color:#fff;
+    class ApprovalDB,Drafts,Publications gate;
+    class CP,DB,LTM mem;
+    class Tavily,Firecrawl,Trafilatura,FB,LI,IG ext;
+
+    note1["Approval: decided in DB by API → graph resumes with<br/>Command(resume=...). Publisher re-verifies approval +<br/>live draft hash. Timeout blocks publishing."]
+    note1 -.-> Gate

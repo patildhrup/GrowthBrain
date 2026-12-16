@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import {
-  Activity,
   ChartNoAxesColumn,
   FlaskConical,
   History,
@@ -9,14 +8,11 @@ import {
   Megaphone,
   Menu,
   Plus,
-  Settings,
   ShieldCheck,
-  Sparkles,
   X,
 } from "lucide-react";
 import { endpoints } from "../api/client";
 import Logo from "./Logo";
-import { Badge, Spinner } from "./ui";
 
 const NAV = [
   {
@@ -34,10 +30,6 @@ const NAV = [
       { to: "/research-history", label: "Research history", icon: History },
       { to: "/approvals", label: "Approvals", icon: ShieldCheck, badgeKey: "approvals" },
     ],
-  },
-  {
-    section: "System",
-    items: [{ to: "/settings", label: "Settings", icon: Settings }],
   },
 ];
 
@@ -74,20 +66,15 @@ function NavItem({ item, pendingApprovals, onNavigate }) {
 
 export default function Layout({ children }) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [health, setHealth] = useState(null);
   const [pending, setPending] = useState(0);
   const location = useLocation();
 
   useEffect(() => {
     let cancelled = false;
-    Promise.allSettled([endpoints.health(), endpoints.approvals({ status: "pending", limit: 100 })])
-      .then(([healthResult, approvalsResult]) => {
-        if (cancelled) return;
-        if (healthResult.status === "fulfilled") setHealth(healthResult.value);
-        if (approvalsResult.status === "fulfilled") {
-          setPending(approvalsResult.value?.length || 0);
-        }
-      });
+    endpoints.approvals({ status: "pending", limit: 100 }).then((data) => {
+      if (cancelled) return;
+      setPending(data?.length || 0);
+    });
     return () => {
       cancelled = true;
     };
@@ -96,9 +83,6 @@ export default function Layout({ children }) {
   useEffect(() => {
     setMobileOpen(false);
   }, [location.pathname]);
-
-  const runtime = health?.runtime;
-  const apiOnline = health?.status === "ok";
 
   return (
     <div className="min-h-screen">
@@ -154,41 +138,7 @@ export default function Layout({ children }) {
         </nav>
 
         <div className="border-t border-white/6 p-3">
-          <div className="rounded-xl border border-white/6 bg-white/[0.02] p-3">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-2 text-xs font-medium text-slate-300">
-                <Activity className="size-3.5 text-mint-400" /> System
-              </span>
-              {health ? (
-                <Badge tone={apiOnline ? "mint" : "rose"} dot>
-                  {apiOnline ? "Online" : "Degraded"}
-                </Badge>
-              ) : (
-                <Spinner className="size-3.5 text-slate-500" />
-              )}
-            </div>
-            <dl className="mt-2.5 space-y-1.5 text-[11px]">
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-ink">Model</dt>
-                <dd className="truncate font-mono text-slate-300">
-                  {runtime ? (runtime.nvidia_configured ? "NVIDIA NIM" : "Local / mock") : "—"}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-ink">Publishing</dt>
-                <dd className="font-mono uppercase text-slate-300">
-                  {runtime?.publishing_mode || "—"}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-slate-ink">Search</dt>
-                <dd className="font-mono uppercase text-slate-300">
-                  {runtime?.search_provider || "—"}
-                </dd>
-              </div>
-            </dl>
-          </div>
-          <p className="mt-3 px-1 text-[10px] leading-4 text-slate-600">
+          <p className="px-1 text-[10px] leading-4 text-slate-600">
             Demo workspace · no authentication. External calls are labelled when mocked.
           </p>
         </div>
@@ -214,16 +164,6 @@ export default function Layout({ children }) {
           </div>
 
           <div className="flex items-center gap-2">
-            {runtime?.mock_external_apis && (
-              <Badge tone="amber" dot className="hidden sm:inline-flex">
-                Mock external APIs
-              </Badge>
-            )}
-            {runtime?.publishing_mode === "mock" && (
-              <Badge tone="violet" className="hidden md:inline-flex">
-                <Sparkles className="size-3" /> Mock publisher
-              </Badge>
-            )}
             <a
               href="/"
               className="btn-ghost btn-sm hidden sm:inline-flex"
@@ -252,7 +192,6 @@ function pathTitle(pathname) {
     "/campaigns": "Campaigns",
     "/research-history": "Research history",
     "/approvals": "Approvals",
-    "/settings": "Settings",
   };
   return map[pathname] || "GrowthBrain";
 }

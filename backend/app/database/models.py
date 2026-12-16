@@ -39,7 +39,7 @@ class TimestampMixin:
 
 
 class User(Base, TimestampMixin):
-    __tablename__ = "users"
+    __tablename__ = "gw_users"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
@@ -48,10 +48,10 @@ class User(Base, TimestampMixin):
 
 
 class BrandProfile(Base, TimestampMixin):
-    __tablename__ = "brand_profiles"
+    __tablename__ = "gw_brand_profiles"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("gw_users.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     product_name: Mapped[str | None] = mapped_column(String(255))
     product_description: Mapped[str | None] = mapped_column(Text)
@@ -64,10 +64,10 @@ class BrandProfile(Base, TimestampMixin):
 
 
 class LlmSetting(Base, TimestampMixin):
-    __tablename__ = "llm_settings"
+    __tablename__ = "gw_llm_settings"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), unique=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("gw_users.id", ondelete="CASCADE"), unique=True)
     provider: Mapped[str] = mapped_column(String(32), default="nvidia")
     model: Mapped[str] = mapped_column(String(255), default="nvidia/nemotron-3.5-lightning-30b-a3b")
     base_url: Mapped[str | None] = mapped_column(String(500))
@@ -76,10 +76,10 @@ class LlmSetting(Base, TimestampMixin):
 
 
 class WorkflowRun(Base, TimestampMixin):
-    __tablename__ = "workflow_runs"
+    __tablename__ = "gw_workflow_runs"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("gw_users.id", ondelete="CASCADE"), index=True)
     kind: Mapped[str] = mapped_column(String(16), nullable=False, index=True)  # marketing | research
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     title: Mapped[str] = mapped_column(String(500), nullable=False, default="Untitled workflow")
@@ -101,14 +101,14 @@ class WorkflowRun(Base, TimestampMixin):
 
 
 class Task(Base, TimestampMixin):
-    __tablename__ = "tasks"
+    __tablename__ = "gw_tasks"
     __table_args__ = (
-        UniqueConstraint("workflow_id", "key", name="uq_task_workflow_key"),
-        Index("ix_tasks_workflow_status", "workflow_id", "status"),
+        UniqueConstraint("workflow_id", "key", name="uq_gw_task_workflow_key"),
+        Index("ix_gw_tasks_workflow_status", "workflow_id", "status"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    workflow_id: Mapped[str] = mapped_column(ForeignKey("workflow_runs.id", ondelete="CASCADE"))
+    workflow_id: Mapped[str] = mapped_column(ForeignKey("gw_workflow_runs.id", ondelete="CASCADE"))
     key: Mapped[str] = mapped_column(String(80), nullable=False)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
@@ -127,11 +127,11 @@ class Task(Base, TimestampMixin):
 
 
 class AgentOutput(Base):
-    __tablename__ = "agent_outputs"
-    __table_args__ = (Index("ix_agent_outputs_workflow_agent", "workflow_id", "agent"),)
+    __tablename__ = "gw_agent_outputs"
+    __table_args__ = (Index("ix_gw_agent_outputs_workflow_agent", "workflow_id", "agent"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    workflow_id: Mapped[str] = mapped_column(ForeignKey("workflow_runs.id", ondelete="CASCADE"), index=True)
+    workflow_id: Mapped[str] = mapped_column(ForeignKey("gw_workflow_runs.id", ondelete="CASCADE"), index=True)
     task_id: Mapped[str | None] = mapped_column(String(32), index=True)
     agent: Mapped[str] = mapped_column(String(80), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
@@ -143,10 +143,10 @@ class AgentOutput(Base):
 
 
 class Campaign(Base, TimestampMixin):
-    __tablename__ = "campaigns"
+    __tablename__ = "gw_campaigns"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("gw_users.id", ondelete="CASCADE"), index=True)
     workflow_id: Mapped[str] = mapped_column(String(32), index=True)
     brand_profile_id: Mapped[str | None] = mapped_column(String(32))
     name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -158,8 +158,8 @@ class Campaign(Base, TimestampMixin):
 
 
 class ContentDraft(Base, TimestampMixin):
-    __tablename__ = "content_drafts"
-    __table_args__ = (Index("ix_content_drafts_workflow_status", "workflow_id", "status"),)
+    __tablename__ = "gw_content_drafts"
+    __table_args__ = (Index("ix_gw_content_drafts_workflow_status", "workflow_id", "status"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     workflow_id: Mapped[str] = mapped_column(String(32), index=True)
@@ -178,8 +178,8 @@ class ContentDraft(Base, TimestampMixin):
 
 
 class Approval(Base):
-    __tablename__ = "approvals"
-    __table_args__ = (Index("ix_approvals_workflow_status", "workflow_id", "status"),)
+    __tablename__ = "gw_approvals"
+    __table_args__ = (Index("ix_gw_approvals_workflow_status", "workflow_id", "status"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     workflow_id: Mapped[str] = mapped_column(String(32), index=True)
@@ -196,8 +196,8 @@ class Approval(Base):
 
 
 class Publication(Base):
-    __tablename__ = "publications"
-    __table_args__ = (UniqueConstraint("draft_id", name="uq_publications_draft"),)
+    __tablename__ = "gw_publications"
+    __table_args__ = (UniqueConstraint("draft_id", name="uq_gw_publications_draft"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     workflow_id: Mapped[str] = mapped_column(String(32), index=True)
@@ -212,7 +212,7 @@ class Publication(Base):
 
 
 class ResearchReport(Base):
-    __tablename__ = "research_reports"
+    __tablename__ = "gw_research_reports"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     workflow_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
@@ -230,7 +230,7 @@ class ResearchReport(Base):
 
 
 class ResearchHistory(Base):
-    __tablename__ = "research_history"
+    __tablename__ = "gw_research_history"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     workflow_id: Mapped[str] = mapped_column(String(32), unique=True, index=True)
@@ -245,10 +245,10 @@ class ResearchHistory(Base):
 
 
 class ResearchSource(Base):
-    __tablename__ = "research_sources"
+    __tablename__ = "gw_research_sources"
     __table_args__ = (
-        Index("ix_research_sources_canonical", "canonical_url"),
-        Index("ix_research_sources_hash", "content_hash"),
+        Index("ix_gw_research_sources_canonical", "canonical_url"),
+        Index("ix_gw_research_sources_hash", "content_hash"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -269,7 +269,7 @@ class ResearchSource(Base):
 
 
 class AnalyticsRecord(Base):
-    __tablename__ = "analytics"
+    __tablename__ = "gw_analytics"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     workflow_id: Mapped[str] = mapped_column(String(32), index=True)
@@ -283,10 +283,10 @@ class AnalyticsRecord(Base):
 
 
 class LongTermMemory(Base):
-    __tablename__ = "long_term_memory"
+    __tablename__ = "gw_long_term_memory"
     __table_args__ = (
-        Index("ix_ltm_scope", "user_id", "namespace", "kind"),
-        Index("ix_ltm_content_hash", "content_hash"),
+        Index("ix_gw_ltm_scope", "user_id", "namespace", "kind"),
+        Index("ix_gw_ltm_content_hash", "content_hash"),
     )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
@@ -305,12 +305,12 @@ class LongTermMemory(Base):
 
 
 class WorkflowEvent(Base):
-    __tablename__ = "workflow_events"
-    __table_args__ = (Index("ix_workflow_events_workflow_id", "workflow_id", "id"),)
+    __tablename__ = "gw_workflow_events"
+    __table_args__ = (Index("ix_gw_workflow_events_workflow_id", "workflow_id", "id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     workflow_id: Mapped[str] = mapped_column(
-        ForeignKey("workflow_runs.id", ondelete="CASCADE")
+        ForeignKey("gw_workflow_runs.id", ondelete="CASCADE")
     )
     type: Mapped[str] = mapped_column(String(60), nullable=False)
     agent: Mapped[str | None] = mapped_column(String(80))
@@ -321,8 +321,8 @@ class WorkflowEvent(Base):
 
 
 class ToolExecution(Base):
-    __tablename__ = "tool_executions"
-    __table_args__ = (Index("ix_tool_exec_workflow", "workflow_id", "id"),)
+    __tablename__ = "gw_tool_executions"
+    __table_args__ = (Index("ix_gw_tool_exec_workflow", "workflow_id", "id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     workflow_id: Mapped[str | None] = mapped_column(String(32), index=True)

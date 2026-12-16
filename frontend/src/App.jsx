@@ -9,7 +9,6 @@ import Campaigns from "./pages/Campaigns";
 import ResearchHistory from "./pages/ResearchHistory";
 import Approvals from "./pages/Approvals";
 import WorkflowDetail from "./pages/WorkflowDetail";
-import Settings from "./pages/Settings";
 
 function NotFound() {
   return (
@@ -42,7 +41,6 @@ export default function App() {
           <Route path="/research-history" element={<ResearchHistory />} />
           <Route path="/approvals" element={<Approvals />} />
           <Route path="/workflows/:id" element={<WorkflowDetail />} />
-          <Route path="/settings" element={<Settings />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

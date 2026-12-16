@@ -50,6 +50,9 @@ async def provider_health() -> dict[str, Any]:
             "provider": "mock" if settings.mock_external_apis else settings.search_provider,
             "mock_external_apis": settings.mock_external_apis,
         },
-        "publishing": {"mode": settings.publishing_mode},
+        "publishing": {
+            "mode": settings.publishing_mode,
+            "facebook_configured": bool(settings.resolved_facebook_page_token),
+        },
         "checkpointer": {"backend": settings.checkpoint_backend},
     }

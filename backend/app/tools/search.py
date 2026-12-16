@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import random
@@ -137,8 +138,38 @@ class TavilyAdapter:
         return results, False
 
 
+class FirecrawlSearchAdapter:
+    """Web search through Firecrawl's SDK (useful when Tavily is unavailable)."""
+
+    name = "firecrawl"
+
+    async def search(self, query: str, max_results: int) -> tuple[list[SearchResult], bool]:
+        if not settings.firecrawl_api_key:
+            raise ToolExecutionError("SEARCH_PROVIDER=firecrawl requires FIRECRAWL_API_KEY")
+        try:
+            from firecrawl import FirecrawlApp
+        except ImportError as exc:  # pragma: no cover - dependency is pinned
+            raise ToolExecutionError("firecrawl-py is not installed") from exc
+        client = FirecrawlApp(
+            api_key=settings.firecrawl_api_key,
+            api_url=settings.firecrawl_api_url,
+        )
+        response = await asyncio.to_thread(client.search, query, limit=max_results)
+        results = [
+            SearchResult(
+                title=str(item.title or item.url),
+                url=str(item.url),
+                snippet=str(item.description or "")[:1200],
+                source="firecrawl",
+            )
+            for item in (response.web or [])[:max_results]
+            if item.url
+        ]
+        return results, False
+
+
 class SearchService:
-    """Configurable search adapter. Default is the labelled mock adapter."""
+    """Configurable search adapter with an optional Firecrawl fallback."""
 
     def __init__(self) -> None:
         self.provider = settings.search_provider
@@ -146,21 +177,38 @@ class SearchService:
             "mock": MockSearchAdapter(),
             "searxng": SearxngAdapter(),
             "tavily": TavilyAdapter(),
+            "firecrawl": FirecrawlSearchAdapter(),
         }[self.provider]
 
     async def search(self, query: str, max_results: int = 6) -> tuple[list[SearchResult], bool]:
-        if settings.mock_external_apis:
+        if settings.mock_external_apis or self.provider == "mock":
             return MockSearchAdapter().search(query, max_results)
+        primary_error: Exception | None = None
         try:
-            if self.provider == "mock":
-                return MockSearchAdapter().search(query, max_results)
             return await self._adapter.search(query, max_results)  # type: ignore[attr-defined]
-        except httpx.HTTPStatusError as exc:
+        except (httpx.HTTPError, ToolExecutionError, ValueError, KeyError) as exc:
+            primary_error = exc
+            logger.warning("Search provider '%s' failed: %s", self.provider, exc)
+        if settings.firecrawl_api_key and self.provider != "firecrawl":
+            try:
+                return await FirecrawlSearchAdapter().search(query, max_results)
+            except Exception as exc:  # noqa: BLE001 - fallback should not crash a run
+                raise ToolExecutionError(
+                    f"Search providers '{self.provider}' and 'firecrawl' both failed: "
+                    f"{primary_error}; {exc}"
+                ) from exc
+        if isinstance(primary_error, httpx.HTTPStatusError):
             raise ToolExecutionError(
-                f"Search provider '{self.provider}' returned HTTP {exc.response.status_code}"
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise ToolExecutionError(f"Search provider '{self.provider}' is unreachable: {exc}") from exc
+                f"Search provider '{self.provider}' returned HTTP "
+                f"{primary_error.response.status_code}"
+            ) from primary_error
+        if isinstance(primary_error, httpx.HTTPError):
+            raise ToolExecutionError(
+                f"Search provider '{self.provider}' is unreachable: {primary_error}"
+            ) from primary_error
+        raise ToolExecutionError(
+            f"Search provider '{self.provider}' failed: {primary_error}"
+        ) from primary_error
 
 
 search_service = SearchService()

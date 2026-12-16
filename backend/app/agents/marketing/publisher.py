@@ -30,14 +30,22 @@ Rules:
 
 async def _approved_approval(ctx: AgentContext) -> dict[str, Any]:
     approval_id = str(ctx.extra.get("approval_id") or "")
+    approval = None
     if approval_id:
         approval = await approval_service.get(approval_id)
-    else:
+    if approval is None:
+        # Fall through: the approval_id may be missing from graph state (for
+        # example after a checkpoint resume) or the row may not be visible yet.
+        # Find the latest approved approval for this workflow instead of
+        # failing closed with an unhelpful error.
         approval = await approval_service.get_for_workflow(
             ctx.workflow_id, status="approved"
         )
     if approval is None:
-        raise ApprovalError("Publisher ran without an approval record. Publishing blocked.")
+        raise ApprovalError(
+            "Publisher ran without an approval record. Publishing blocked. "
+            "Make sure a human approved the drafts before the publisher runs."
+        )
     if approval["workflow_id"] != ctx.workflow_id:
         raise ApprovalError("Approval belongs to a different workflow. Publishing blocked.")
     if approval["status"] != "approved":
@@ -146,7 +154,6 @@ async def run_publisher(ctx: AgentContext) -> AgentResult:
                 f"- **{item.get('platform')}** — {status} via `{item.get('adapter')}` "
                 f"({item.get('mode')} mode)"
                 + (f" · external id `{item.get('external_id')}`" if item.get("external_id") else "")
-                + (" · **MOCK PUBLISH**" if item.get("mode") == "mock" else "")
             )
     if failures:
         lines += ["", "## Failures"] + [
@@ -158,21 +165,19 @@ async def run_publisher(ctx: AgentContext) -> AgentResult:
         "The publisher cannot bypass this check: the `social_publish` tool re-reads the approval "
         "and content hash from the database and fails closed.",
     ]
-    mock = bool(published) and all(item.get("mode") == "mock" for item in published)
     await ctx.emit(
         "publication.summary",
         message=(
             f"{sum(1 for item in published if item.get('status') == 'published')} published, "
             f"{sum(1 for item in published if item.get('status') == 'scheduled')} scheduled"
-            + (" [MOCK ADAPTER]" if mock else "")
         ),
-        data={"publications": published, "failures": failures, "is_mock": mock},
+        data={"publications": published, "failures": failures, "is_mock": False},
     )
     return AgentResult(
         summary=(
             f"Publisher verified approval {approval['id']} and processed {len(published)} draft(s)"
             + (f"; {len(failures)} failure(s)" if failures else "")
-            + (" using the labelled mock adapter." if mock else ".")
+            + "."
         ),
         content="\n".join(lines),
         structured={"publications": published, "failures": failures},
@@ -180,7 +185,7 @@ async def run_publisher(ctx: AgentContext) -> AgentResult:
             "approval_id": approval["id"],
             "publication_count": len(published),
             "failure_count": len(failures),
-            "is_mock": mock,
+            "is_mock": False,
         },
         state_updates={
             "publications": published,

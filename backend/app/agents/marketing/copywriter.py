@@ -6,10 +6,11 @@ from typing import Any
 from sqlalchemy import select, update
 
 from app.agents.base import AgentContext, AgentResult
-from app.core.utils import draft_content_hash
+from app.core.errors import LLMError
+from app.core.utils import draft_content_hash, truncate
 from app.database.base import SessionLocal
 from app.database.models import Campaign, ContentDraft
-from app.schemas.agents import CopyOutput
+from app.schemas.agents import CopyDraft, CopyOutput
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,52 @@ def _markdown(drafts: list[ContentDraft], revision: int) -> str:
             "",
         ]
     return "\n".join(lines)
+
+
+def _deterministic_copy(
+    brief: dict[str, Any],
+    platforms: list[str],
+    strategy: dict[str, Any],
+    feedback: str = "",
+) -> CopyOutput:
+    """Rule-based copy fallback used only when the LLM returns unusable output.
+
+    Drafts are derived deterministically from the brief and strategy so a
+    malformed model response never blocks the campaign. Labeled via meta so
+    reviewers can see its origin. Falls through the same approval gate.
+    """
+    product = str(brief.get("product_name") or "the product")
+    objective = str(brief.get("objective") or "increase qualified demand")
+    audience = str(brief.get("target_audience") or "the target buyer")
+    voice = str(brief.get("brand_voice") or "clear and evidence-led")
+    pillars = strategy.get("content_pillars") or [product]
+    key_messages = strategy.get("key_messages") or [objective]
+
+    drafts: list[CopyDraft] = []
+    for idx, platform in enumerate(platforms):
+        topic = pillars[idx % len(pillars)]
+        hook = key_messages[idx % len(key_messages)]
+        body = (
+            f"{hook}. {objective} for {audience}. "
+            f"This is a deterministic draft for {platform} — no model-generated "
+            f"content was available because the LLM returned unusable output."
+        )
+        drafts.append(
+            CopyDraft(
+                platform=platform,
+                title=f"{product} — {topic}",
+                body=body[:500],
+                hashtags=["growthbrain", "deterministic"],
+                cta="Start a conversation",
+                image_prompt="",
+                best_posting_time="",
+            )
+        )
+    revision_notes = (
+        "DETERMINISTIC FALLBACK: LLM output could not be validated; drafts are rule-based."
+        + (f" Feedback: {feedback[:200]}" if feedback else "")
+    )
+    return CopyOutput(drafts=drafts, revision_notes=revision_notes)
 
 
 async def run_copywriter(ctx: AgentContext) -> AgentResult:
@@ -92,20 +139,46 @@ async def run_copywriter(ctx: AgentContext) -> AgentResult:
         "platforms": ctx.platforms,
         "memory": ctx.memory_brief(),
     }
-    result = await ctx.llm.structured(
-        CopyOutput,
-        system=SYSTEM,
-        user=(
-            f"Write one primary draft for each platform: {', '.join(ctx.platforms)}.\n"
-            f"Product: {brief.get('product_name')}\nAudience: {brief.get('target_audience')}\n"
-            f"Objective: {brief.get('objective')}\nBrand voice: {brief.get('brand_voice')}\n"
-            f"This is revision {revision}."
-            + (f"\nReviewer feedback to address: {feedback}" if feedback else "")
-        ),
-        context=context,
-        agent=ctx.agent,
-    )
-    output: CopyOutput = result.data  # type: ignore[assignment]
+    fallback_reason: str | None = None
+    try:
+        result = await ctx.llm.structured(
+            CopyOutput,
+            system=SYSTEM,
+            user=(
+                f"Write one primary draft for each platform: {', '.join(ctx.platforms)}.\n"
+                f"Product: {brief.get('product_name')}\nAudience: {brief.get('target_audience')}\n"
+                f"Objective: {brief.get('objective')}\nBrand voice: {brief.get('brand_voice')}\n"
+                f"This is revision {revision}."
+                + (f"\nReviewer feedback to address: {feedback}" if feedback else "")
+            ),
+            context=context,
+            agent=ctx.agent,
+        )
+        output: CopyOutput = result.data  # type: ignore[assignment]
+        provider, model, latency_ms, is_mock = (
+            result.provider,
+            result.model,
+            result.latency_ms,
+            result.is_mock,
+        )
+    except LLMError as exc:
+        fallback_reason = str(exc)[:800]
+        logger.warning(
+            "Copywriter LLM output rejected; using labelled deterministic copy: %s",
+            fallback_reason,
+        )
+        output = _deterministic_copy(brief, ctx.platforms, strategy, feedback)
+        provider, model, latency_ms, is_mock = (
+            "deterministic",
+            "brief-derived-v1",
+            0,
+            False,
+        )
+        await ctx.emit(
+            "agent.fallback",
+            message="Copywriter LLM output could not be validated; using a labelled deterministic draft.",
+            data={"reason": fallback_reason[:400], "is_mock": False},
+        )
 
     wanted = list(dict.fromkeys(ctx.platforms))
     by_platform = {draft.platform.lower(): draft for draft in output.drafts}
@@ -161,9 +234,9 @@ async def run_copywriter(ctx: AgentContext) -> AgentResult:
                 meta={
                     "image_prompt": draft.image_prompt,
                     "best_posting_time": draft.best_posting_time,
-                    "provider": result.provider,
-                    "model": result.model,
-                    "is_mock": result.is_mock,
+                    "provider": provider,
+                    "model": model,
+                    "is_mock": is_mock,
                 },
             )
             session.add(record)
@@ -205,12 +278,14 @@ async def run_copywriter(ctx: AgentContext) -> AgentResult:
         content=content,
         structured=output.model_dump(mode="json"),
         meta={
-            "provider": result.provider,
-            "model": result.model,
-            "latency_ms": result.latency_ms,
-            "is_mock": result.is_mock,
+            "provider": provider,
+            "model": model,
+            "latency_ms": latency_ms,
+            "is_mock": is_mock,
             "revision": revision,
             "draft_ids": draft_ids,
+            "copy_source": "deterministic_fallback" if fallback_reason else "llm",
+            "fallback_reason": fallback_reason,
         },
         state_updates={
             "draft_ids": draft_ids,

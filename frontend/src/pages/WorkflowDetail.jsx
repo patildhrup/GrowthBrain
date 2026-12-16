@@ -437,7 +437,6 @@ function Overview({ workflow, bundle, tasks, events, approval, now, isResearch, 
           <div className="panel">
             <div className="panel-head">
               <h2 className="text-sm font-semibold text-slate-100">Publications</h2>
-              {bundle.publications[0].mode === "mock" && <MockBadge />}
             </div>
             <ul className="divide-y divide-white/[0.05]">
               {bundle.publications.map((publication) => (
@@ -807,7 +806,6 @@ function Artifacts({ bundle, workflow, onOpenReport }) {
         <div className="panel">
           <div className="panel-head">
             <h2 className="text-sm font-semibold text-slate-100">Publication log</h2>
-            {publications.some((item) => item.mode === "mock") && <MockBadge />}
           </div>
           <div className="overflow-x-auto">
             <table className="w-full min-w-[640px] text-sm">
@@ -827,7 +825,7 @@ function Artifacts({ bundle, workflow, onOpenReport }) {
                     <td className="px-4 py-2.5 capitalize text-slate-200">{item.platform}</td>
                     <td className="px-4 py-2.5 font-mono text-[11px] text-slate-400">{item.adapter}</td>
                     <td className="px-4 py-2.5">
-                      <Badge tone={item.mode === "mock" ? "amber" : "mint"}>{item.mode}</Badge>
+                      <Badge tone="mint">{item.mode}</Badge>
                     </td>
                     <td className="px-4 py-2.5 capitalize text-slate-300">{item.status}</td>
                     <td className="px-4 py-2.5 font-mono text-[10.5px] text-slate-500">

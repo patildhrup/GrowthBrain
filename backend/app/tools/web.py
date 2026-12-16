@@ -55,10 +55,9 @@ async def assert_public_url(url: str) -> None:
         raise ToolExecutionError("Private network addresses are blocked (SSRF protection)")
 
 
-def extract_page(html: str, url: str) -> dict[str, Any]:
+def _page_meta(html: str, url: str) -> tuple[str, str, str | None]:
+    """Extract title, description and publication date from document metadata."""
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "iframe", "svg", "form"]):
-        tag.decompose()
     title = ""
     if soup.title and soup.title.string:
         title = soup.title.string.strip()
@@ -75,7 +74,13 @@ def extract_page(html: str, url: str) -> dict[str, Any]:
         if tag and tag.get("content"):
             published = str(tag["content"])[:64]
             break
-    # Prefer semantic containers, then paragraphs.
+    return title[:500], description[:1000], published
+
+
+def _extract_with_beautifulsoup(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "iframe", "svg", "form"]):
+        tag.decompose()
     candidates = soup.select("article, main")
     container = max(candidates, key=lambda node: len(node.get_text()), default=soup.body or soup)
     chunks: list[str] = []
@@ -88,17 +93,95 @@ def extract_page(html: str, url: str) -> dict[str, Any]:
         if sum(len(chunk) for chunk in chunks) > 14000:
             break
     text = "\n\n".join(chunks).strip() or container.get_text(" ", strip=True)[:12000]
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _extract_with_trafilatura(html: str) -> str:
+    try:
+        import trafilatura
+    except ImportError:  # pragma: no cover - dependency is pinned
+        return ""
+    try:
+        return (
+            trafilatura.extract(
+                html,
+                include_comments=False,
+                include_tables=True,
+                favor_recall=True,
+                output_format="txt",
+            )
+            or ""
+        ).strip()
+    except Exception as exc:  # noqa: BLE001 - fall back to the DOM extractor
+        logger.warning("trafilatura extraction failed: %s", exc)
+        return ""
+
+
+async def _scrape_with_firecrawl(url: str) -> str:
+    if not settings.firecrawl_api_key:
+        return ""
+    try:
+        from firecrawl import FirecrawlApp
+    except ImportError:  # pragma: no cover - dependency is pinned
+        return ""
+    try:
+        client = FirecrawlApp(
+            api_key=settings.firecrawl_api_key,
+            api_url=settings.firecrawl_api_url,
+        )
+        response = await asyncio.to_thread(
+            client.scrape_url,
+            url,
+            {
+                "formats": ["markdown"],
+                "onlyMainContent": True,
+                "timeout": settings.fetch_timeout_seconds * 1000,
+            },
+        )
+        # firecrawl-py v2 returns a Document directly; v1 wraps it in `.data`.
+        data = getattr(response, "data", None)
+        markdown = getattr(data, "markdown", None) if data is not None else None
+        if markdown is None:
+            markdown = getattr(response, "markdown", None)
+        if isinstance(data, dict):
+            markdown = markdown or data.get("markdown")
+        return str(markdown or "").strip()
+    except Exception as exc:  # noqa: BLE001 - never fail a fetch because of the fallback
+        logger.warning("Firecrawl scrape failed for %s: %s", url, exc)
+        return ""
+
+
+async def extract_page(html: str, url: str) -> dict[str, Any]:
+    """Extract readable page text with trafilatura, with layered fallbacks."""
+    title, description, published = _page_meta(html, url)
+    extractor = "beautifulsoup"
+    text = (
+        _extract_with_trafilatura(html)
+        if settings.page_extractor == "trafilatura"
+        else _extract_with_beautifulsoup(html)
+    )
+    if text:
+        extractor = "trafilatura"
+    if len(text) < 200 and settings.firecrawl_api_key:
+        scraped = await _scrape_with_firecrawl(url)
+        if scraped:
+            text = scraped
+            extractor = "firecrawl"
+    if not text:
+        text = _extract_with_beautifulsoup(html)
+        extractor = "beautifulsoup"
+    text = re.sub(r"\n{3,}", "\n\n", text)[:16000]
     return {
         "url": url,
         "canonical_url": canonicalize_url(url),
-        "title": title[:500],
-        "description": description[:1000],
-        "text": text[:16000],
+        "title": title,
+        "description": description,
+        "text": text,
         "published_at": published,
         "content_hash": sha256_text(f"{title}\n{text}"),
         "fetched_at": datetime.now(UTC).isoformat(),
         "word_count": len(text.split()),
+        "extractor": extractor,
     }
 
 
@@ -155,7 +238,7 @@ async def _fetch_page(args: BaseModel, ctx: ToolContext) -> ToolResult:
     except httpx.HTTPError as exc:
         raise ToolExecutionError(f"Fetch failed: {exc}") from exc
 
-    result = extract_page(html, final_url)
+    result = await extract_page(html, final_url)
     if not payload.include_full_text:
         result["text"] = result["text"][:1500]
     return ToolResult(

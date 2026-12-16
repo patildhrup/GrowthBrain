@@ -11,6 +11,7 @@ from sqlalchemy import desc, select
 from app.agents.base import AgentContext
 from app.agents.registry import agent_label, agent_spec, is_known_agent
 from app.core.config import settings
+from app.core.errors import LLMError
 from app.core.utils import as_utc, slugify, truncate, utcnow
 from app.database.base import SessionLocal
 from app.database.models import (
@@ -96,6 +97,7 @@ def _normalise_planned(
     planned: list[dict[str, Any]],
     *,
     existing_keys: set[str] | None = None,
+    exclude_agents: set[str] | None = None,
     limit: int = 16,
 ) -> list[dict[str, Any]]:
     existing_keys = set(existing_keys or set())
@@ -103,6 +105,11 @@ def _normalise_planned(
     for index, item in enumerate(planned):
         title = str(item.get("title") or "Untitled task").strip()
         description = str(item.get("description") or title).strip()
+        agent = str(item.get("agent") or "").strip()
+        if not is_known_agent(kind, agent):
+            agent = _fallback_agent(kind, f"{title} {description} {agent}")
+        if exclude_agents and agent in exclude_agents:
+            continue
         key = slugify(str(item.get("key") or title), 60).replace("-", "_")
         if not key:
             key = f"task_{index + 1}"
@@ -112,9 +119,6 @@ def _normalise_planned(
             candidate = f"{key}_{suffix}"
             suffix += 1
         existing_keys.add(candidate)
-        agent = str(item.get("agent") or "").strip()
-        if not is_known_agent(kind, agent):
-            agent = _fallback_agent(kind, f"{title} {description} {agent}")
         output.append(
             {
                 "key": candidate,
@@ -137,6 +141,7 @@ async def add_tasks(
     kind: str,
     iteration: int,
     max_tasks: int,
+    exclude_agents: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not planned:
         return []
@@ -151,6 +156,7 @@ async def add_tasks(
             kind,
             planned,
             existing_keys=existing_keys,
+            exclude_agents=exclude_agents,
             limit=min(room, len(planned)),
         )
         created: list[Task] = []
@@ -344,6 +350,93 @@ async def _update_workflow(workflow_id: str, **values: Any) -> None:
 
 
 # ---------------------------------------------------------------------- planner
+def _deterministic_plan(kind: str, state: dict[str, Any]) -> Any:
+    """Rule-based plan fallback used only when the LLM returns unusable output.
+
+    Keeps the workflow moving instead of failing on the first agent step.
+    Labelled so reviewers can see its origin. Still passes through the same
+    approval gate (marketing) or research synthesis.
+    """
+    from app.schemas.agents import PlanOutput, PlannedTask, ResearchPlanOutput
+
+    if kind == "marketing":
+        brief = state.get("brief") or {}
+        product = str(brief.get("product_name") or "the product")
+        objective = str(brief.get("objective") or "increase qualified demand")
+        audience = str(brief.get("target_audience") or "the target buyer")
+        platforms = list(brief.get("platforms") or ["linkedin"])
+        tasks = [
+            PlannedTask(
+                key="competitor_scan",
+                agent="trend_watcher",
+                title="Scan competitors and category trends",
+                description=f"Research competitors and market trends for {product} targeting {audience}.",
+                priority=2,
+            ),
+            PlannedTask(
+                key="market_strategy",
+                agent="strategist",
+                title="Build positioning and content calendar",
+                description=f"Derive strategy and calendar for {product}: {objective}.",
+                priority=3,
+            ),
+            PlannedTask(
+                key="content_drafts",
+                agent="copywriter",
+                title="Write platform-native drafts",
+                description=f"Draft posts for {', '.join(platforms)} based on the approved strategy.",
+                priority=4,
+            ),
+        ]
+        return PlanOutput(
+            reasoning="DETERMINISTIC FALLBACK: LLM planner output could not be validated; using a rule-based plan.",
+            tasks=tasks,
+            assumptions=[
+                "No model-generated plan was available; tasks are derived from the campaign brief.",
+            ],
+        )
+    else:
+        query = str(state.get("query") or "research question")
+        tasks = [
+            PlannedTask(
+                key="competitor_landscape",
+                agent="research.competitor",
+                title="Map the competitor landscape",
+                description=f"Research competitors and market context for: {query}",
+                priority=2,
+            ),
+            PlannedTask(
+                key="oss_ecosystem_scan",
+                agent="research.ecosystem",
+                title="Scan the open-source ecosystem",
+                description="Survey open-source projects, repos, and adoption signals.",
+                priority=3,
+            ),
+            PlannedTask(
+                key="framework_comparison",
+                agent="research.framework",
+                title="Compare relevant frameworks and technologies",
+                description="Compare technical options and trade-offs.",
+                priority=4,
+            ),
+            PlannedTask(
+                key="partner_landscape",
+                agent="research.partner",
+                title="Identify partnership candidates",
+                description="Find potential partners and integration opportunities.",
+                priority=5,
+            ),
+        ]
+        return ResearchPlanOutput(
+            reasoning="DETERMINISTIC FALLBACK: LLM planner output could not be validated; using a rule-based plan.",
+            tasks=tasks,
+            coverage_goals=["verified facts", "source diversity"],
+            assumptions=[
+                "No model-generated plan was available; tasks are derived from the research question.",
+            ],
+        )
+
+
 async def planner_node(state: WorkflowState) -> dict[str, Any]:
     workflow_id = state["workflow_id"]
     kind = state["kind"]
@@ -375,67 +468,88 @@ async def planner_node(state: WorkflowState) -> dict[str, Any]:
             "platforms": brief.get("platforms"),
             "duration_days": brief.get("duration_days"),
         }
-        result = await llm.structured(
-            PlanOutput,
-            system=(
-                "You are GrowthBrain's Planner/Orchestrator for a marketing workflow. "
-                "Produce the smallest plan that reaches a reviewable, platform-native content set. "
-                "Required: evidence scan, strategy, copywriting. Publishing and analytics happen only "
-                "after a human approval gate that you cannot bypass. Agents available: "
-                "trend_watcher, strategist, copywriter, publisher, analyst. Return JSON."
-            ),
-            user=(
-                f"Goal: {brief.get('objective')}\nProduct: {brief.get('product_name')}\n"
-                f"Audience: {brief.get('target_audience')}\nBrand voice: {brief.get('brand_voice')}\n"
-                f"Platforms: {', '.join(brief.get('platforms') or [])}\n"
-                f"Campaign duration: {brief.get('duration_days')} days\n"
-                "Plan research, strategy and compliant platform-native drafts. Do not plan publishing "
-                "before human approval."
-            ),
-            context=context,
-            agent="planner",
-        )
-        planned = [task.model_dump() for task in result.data.tasks]  # type: ignore[attr-defined]
-        coverage_goals: list[str] = []
-        reasoning = result.data.reasoning  # type: ignore[attr-defined]
-        assumptions = result.data.assumptions  # type: ignore[attr-defined]
+        try:
+            result = await llm.structured(
+                PlanOutput,
+                system=(
+                    "You are GrowthBrain's Planner/Orchestrator for a marketing workflow. "
+                    "Produce the smallest plan that reaches a reviewable, platform-native content set. "
+                    "Required: evidence scan, strategy, copywriting. Publishing and analytics happen only "
+                    "after a human approval gate that you cannot bypass. Agents available: "
+                    "trend_watcher, strategist, copywriter, publisher, analyst. Return JSON."
+                ),
+                user=(
+                    f"Goal: {brief.get('objective')}\nProduct: {brief.get('product_name')}\n"
+                    f"Audience: {brief.get('target_audience')}\nBrand voice: {brief.get('brand_voice')}\n"
+                    f"Platforms: {', '.join(brief.get('platforms') or [])}\n"
+                    f"Campaign duration: {brief.get('duration_days')} days\n"
+                    "Plan research, strategy and compliant platform-native drafts. Do not plan publishing "
+                    "before human approval."
+                ),
+                context=context,
+                agent="planner",
+            )
+            planned = [task.model_dump() for task in result.data.tasks]  # type: ignore[attr-defined]
+            coverage_goals: list[str] = []
+            reasoning = result.data.reasoning  # type: ignore[attr-defined]
+            assumptions = result.data.assumptions  # type: ignore[attr-defined]
+        except LLMError as exc:
+            result = _deterministic_plan(kind, state)
+            planned = [task.model_dump() for task in result.tasks]
+            coverage_goals = []
+            reasoning = result.reasoning
+            assumptions = result.assumptions
     else:
         from app.schemas.agents import ResearchPlanOutput
 
-        result = await llm.structured(
-            ResearchPlanOutput,
-            system=(
-                "You are GrowthBrain's Research Planner. Decompose an executive research question "
-                "into independent, non-overlapping evidence tasks. Agents: research.competitor, "
-                "research.ecosystem, research.framework, research.partner. Synthesis is a later step, "
-                "so do not plan it. Return JSON."
-            ),
-            user=(
-                f"Research question: {state.get('query')}\nDepth: {state.get('depth')}\n"
-                f"Focus areas: {', '.join(state.get('focus_areas') or []) or 'not specified'}\n"
-                "Plan evidence collection that separates verified facts from inference."
-            ),
-            context={
-                "query": state.get("query"),
-                "depth": state.get("depth"),
-                "focus_areas": state.get("focus_areas"),
-                "memory": memory,
-            },
-            agent="research.planner",
-        )
-        planned = [task.model_dump() for task in result.data.tasks]  # type: ignore[attr-defined]
-        coverage_goals = list(result.data.coverage_goals)  # type: ignore[attr-defined]
-        reasoning = result.data.reasoning  # type: ignore[attr-defined]
-        assumptions = result.data.assumptions  # type: ignore[attr-defined]
+        try:
+            result = await llm.structured(
+                ResearchPlanOutput,
+                system=(
+                    "You are GrowthBrain's Research Planner. Decompose an executive research question "
+                    "into independent, non-overlapping evidence tasks. Agents: research.competitor, "
+                    "research.ecosystem, research.framework, research.partner. Synthesis is a later step, "
+                    "so do not plan it. Return JSON."
+                ),
+                user=(
+                    f"Research question: {state.get('query')}\nDepth: {state.get('depth')}\n"
+                    f"Focus areas: {', '.join(state.get('focus_areas') or []) or 'not specified'}\n"
+                    "Plan evidence collection that separates verified facts from inference."
+                ),
+                context={
+                    "query": state.get("query"),
+                    "depth": state.get("depth"),
+                    "focus_areas": state.get("focus_areas"),
+                    "memory": memory,
+                },
+                agent="research.planner",
+            )
+            planned = [task.model_dump() for task in result.data.tasks]  # type: ignore[attr-defined]
+            coverage_goals = list(result.data.coverage_goals)  # type: ignore[attr-defined]
+            reasoning = result.data.reasoning  # type: ignore[attr-defined]
+            assumptions = result.data.assumptions  # type: ignore[attr-defined]
+        except LLMError as exc:
+            result = _deterministic_plan(kind, state)
+            planned = [task.model_dump() for task in result.tasks]
+            coverage_goals = list(result.coverage_goals)
+            reasoning = result.reasoning
+            assumptions = result.assumptions
 
     max_tasks = int(state.get("max_tasks") or (12 if kind == "marketing" else 14))
-    normalised = _normalise_planned(kind, planned, limit=max_tasks)
+    exclude_agents = {"publisher"} if kind == "marketing" else None
+    normalised = _normalise_planned(
+        kind,
+        planned,
+        exclude_agents=exclude_agents,
+        limit=max_tasks,
+    )
     created = await add_tasks(
         workflow_id,
         normalised,
         kind=kind,
         iteration=0,
         max_tasks=max_tasks,
+        exclude_agents=exclude_agents,
     )
     tasks = await load_tasks(workflow_id)
     await event_service.emit(
@@ -474,7 +588,16 @@ async def planner_node(state: WorkflowState) -> dict[str, Any]:
 async def execute_node(state: WorkflowState) -> dict[str, Any]:
     workflow_id = state["workflow_id"]
     tasks = await load_tasks(workflow_id)
-    pending = [task for task in tasks if task["status"] == "pending"]
+    pending = [
+        task
+        for task in tasks
+        if task["status"] == "pending"
+        and not (
+            state["kind"] == "marketing"
+            and state.get("approval_status") != "approved"
+            and task["agent"] == "publisher"
+        )
+    ]
     if not pending:
         return {"tasks": tasks, "next_action": "review"}
 
@@ -787,7 +910,39 @@ async def review_node(state: WorkflowState) -> dict[str, Any]:
             new_tasks = [task.model_dump() for task in review.data.new_tasks]  # type: ignore[attr-defined]
             remove_keys = []
             coverage_summary = review.data.coverage_summary  # type: ignore[attr-defined]
-    except Exception as exc:  # noqa: BLE001
+    except LLMError as exc:
+        # Deterministic fallback when the planner-review LLM is unreachable or
+        # returns unusable output. Marketing: if drafts exist, route to the
+        # human approval gate so publishing can proceed. Research: synthesize
+        # if findings exist, otherwise continue.
+        logger.warning(
+            "Planner review LLM failed for %s; using deterministic fallback: %s",
+            workflow_id,
+            str(exc)[:400],
+        )
+        if kind == "marketing":
+            has_drafts = bool(drafts_payload)
+            decision = "ready_for_approval" if has_drafts else "continue"
+            reasoning = (
+                f"DETERMINISTIC FALLBACK: planner-review LLM failed ({truncate(str(exc), 400)}); "
+                f"routing to {decision}."
+            )
+            summary = f"Review fallback: {decision} ({len(drafts_payload)} draft(s))."
+            new_tasks = []
+            remove_keys = []
+            coverage_summary = ""
+        else:
+            decision = "synthesize" if findings else "continue"
+            reasoning = (
+                f"DETERMINISTIC FALLBACK: planner-review LLM failed ({truncate(str(exc), 400)}); "
+                f"routing to {decision}."
+            )
+            summary = f"Review fallback: {decision} ({len(findings)} finding(s))."
+            new_tasks = []
+            remove_keys = []
+            coverage_summary = summary
+
+    except Exception as exc:  # noqa: BLE001 - unexpected non-LLM errors
         logger.exception("Planner review failed for %s", workflow_id)
         message = f"Planner review failed: {str(exc)[:1200]}"
         await event_service.emit(
@@ -811,6 +966,7 @@ async def review_node(state: WorkflowState) -> dict[str, Any]:
         # same rejection can never spawn duplicate revisions.
         new_tasks = [task for task in new_tasks if task.get("agent") != "copywriter"]
         remove_keys = [key for key in remove_keys if not str(key).startswith("content_revision_")]
+    exclude_agents = {"publisher"} if (kind == "marketing" and approval_status != "approved") else None
     if new_tasks:
         await add_tasks(
             workflow_id,
@@ -818,10 +974,16 @@ async def review_node(state: WorkflowState) -> dict[str, Any]:
             kind=kind,
             iteration=iteration + 1,
             max_tasks=max_tasks,
+            exclude_agents=exclude_agents,
         )
 
     tasks = await load_tasks(workflow_id)
-    pending = [task for task in tasks if task["status"] == "pending"]
+    pending = [
+        task
+        for task in tasks
+        if task["status"] == "pending"
+        and not (exclude_agents and task["agent"] in exclude_agents)
+    ]
     completed_agents = {task["agent"] for task in tasks if task["status"] == "completed"}
     pending_agents = {task["agent"] for task in pending}
     analytics_done = analytics_count > 0 or bool(state.get("analytics_done"))

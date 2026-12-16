@@ -47,7 +47,7 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------ LLM
     llm_provider: Literal["nvidia", "ollama", "mock"] = "nvidia"
-    llm_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    llm_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     llm_base_url: str | None = None
     llm_temperature: float = 0.4
     llm_max_tokens: int = 3072
@@ -56,14 +56,16 @@ class Settings(BaseSettings):
 
     nvidia_api_key: str | None = None
     nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
-    nvidia_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    nvidia_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
     ollama_base_url: str = "http://localhost:11434/v1"
     ollama_model: str = "llama3.1:8b"
 
     # --------------------------------------------------------------- search
-    search_provider: Literal["mock", "searxng", "tavily"] = "mock"
+    search_provider: Literal["mock", "searxng", "tavily", "firecrawl"] = "tavily"
     searxng_base_url: str = "http://localhost:8080"
     tavily_api_key: str | None = None
+    firecrawl_api_key: str | None = None
+    firecrawl_api_url: str = "https://api.firecrawl.dev"
     search_timeout_seconds: int = 20
 
     # ------------------------------------------------------------ research
@@ -77,6 +79,9 @@ class Settings(BaseSettings):
     )
     fetch_timeout_seconds: int = 20
     fetch_max_bytes: int = 3_000_000
+    # trafilatura extracts article text locally; firecrawl is used as a fallback
+    # for JS-heavy pages when a key is configured.
+    page_extractor: Literal["trafilatura", "beautifulsoup"] = "trafilatura"
     research_cache_ttl_hours: int = 168
     research_depth_default: int = 2
     max_research_iterations: int = 4
@@ -86,11 +91,24 @@ class Settings(BaseSettings):
     max_content_revisions: int = 2
 
     # ---------------------------------------------------------- publishing
-    publishing_mode: Literal["mock", "live"] = "mock"
+    # Publishing is always live. There is no mock publisher: every external post
+    # goes through a real platform adapter after the approval gate passes.
     linkedin_access_token: str | None = None
     linkedin_author_urn: str | None = None
     instagram_access_token: str | None = None
     instagram_account_id: str | None = None
+    # Canonical Graph base. Some deployments put a token in META_GRAPH_API;
+    # that value is treated as a token alias below, never as a URL.
+    facebook_graph_base_url: str = "https://graph.facebook.com/v21.0"
+    meta_graph_api: str = "https://graph.facebook.com/v21.0"
+    meta_app_id: str | None = None
+    meta_app_secret: str | None = None
+    facebook_page_id: str | None = None
+    facebook_page_access_token: str | None = None
+    # Accepted aliases so existing Meta env naming also works.
+    meta_page_id: str | None = None
+    meta_page_access_token: str | None = None
+    facebook_access_token: str | None = None
     publish_timeout_seconds: int = 30
 
     # ------------------------------------------------------------ approval
@@ -121,6 +139,36 @@ class Settings(BaseSettings):
     @property
     def rss_feed_list(self) -> list[str]:
         return [feed.strip() for feed in self.rss_feeds.split(",") if feed.strip()]
+
+    @property
+    def publishing_mode(self) -> str:
+        """Kept for read-only API consumers. Publishing is always live."""
+        return "live"
+
+    @property
+    def resolved_meta_graph_base(self) -> str:
+        value = (self.meta_graph_api or "").strip()
+        if value.startswith(("http://", "https://")):
+            return value.rstrip("/")
+        return self.facebook_graph_base_url.rstrip("/")
+
+    @property
+    def resolved_facebook_page_id(self) -> str | None:
+        return self.facebook_page_id or self.meta_page_id
+
+    @property
+    def resolved_facebook_page_token(self) -> str | None:
+        token_alias = (
+            self.meta_graph_api
+            if not (self.meta_graph_api or "").startswith(("http://", "https://"))
+            else None
+        )
+        return (
+            self.facebook_page_access_token
+            or self.meta_page_access_token
+            or self.facebook_access_token
+            or token_alias
+        )
 
     @property
     def resolved_llm_base_url(self) -> str:

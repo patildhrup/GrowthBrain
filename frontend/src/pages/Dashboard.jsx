@@ -165,12 +165,6 @@ export default function Dashboard() {
                 ) : (
                   <LoadingBlock rows={3} />
                 )}
-                <Link
-                  to="/settings"
-                  className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-mint-400 hover:text-mint-300"
-                >
-                  Manage providers & tools <ArrowRight className="size-3" />
-                </Link>
               </Section>
             </div>
           </div>
